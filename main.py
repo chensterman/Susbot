@@ -1,8 +1,8 @@
-
+import asyncio
 import os
-import nextcord
-import threading
 from datetime import datetime
+
+import nextcord
 from dotenv import load_dotenv
 from compositeai.drivers import OpenAIDriver
 from compositeai.agents import AgentResult
@@ -20,20 +20,34 @@ TOKEN = os.getenv('DISCORD_TOKEN')
 intents = nextcord.Intents.all()
 client = nextcord.Client(intents=intents)
 
-# Inititialize Composite.ai agent
-agent = Agent(
-    driver=OpenAIDriver(model="gpt-4o-mini"),
-    description="""
+AGENT_DESCRIPTION = """
     You are a helpful Discord chat bot named Susbot.
     You can use Google and scrape websites to help answer questions.
-    """,
-    tools=[GoogleSerperApiTool(), WebScrapeTool()],
-    max_iterations=10,
-)
+    """
 
 # Per-user rate limit parameters
 rate_limit_period = 5  # Seconds between allowed command executions for each user
 user_last_command_time = {}  # Dictionary to track the last command time for each user
+user_agents = {}
+_reset_task = None
+
+
+def create_agent():
+    return Agent(
+        driver=OpenAIDriver(model="gpt-4o-mini"),
+        description=AGENT_DESCRIPTION,
+        tools=[GoogleSerperApiTool(), WebScrapeTool()],
+        max_iterations=10,
+    )
+
+
+def get_agent(user_id):
+    agent = user_agents.get(user_id)
+    if agent is None:
+        agent = create_agent()
+        user_agents[user_id] = agent
+    return agent
+
 
 async def rate_limiter(message):
     user_id = message.author.id
@@ -52,29 +66,36 @@ async def rate_limiter(message):
     user_last_command_time[user_id] = current_time
     return True
 
-# Background task to reset the rate limit dictionary every hour
-def reset_rate_limit():
-    global user_last_command_time
-    user_last_command_time = {}
-    threading.Timer(3600, reset_rate_limit).start()
 
-threading.Timer(3600, reset_rate_limit).start()
+async def reset_rate_limit():
+    while True:
+        await asyncio.sleep(3600)
+        user_last_command_time.clear()
 
-# Discord on message event    
+
+@client.event
+async def on_ready():
+    global _reset_task
+    if _reset_task is None or _reset_task.done():
+        _reset_task = asyncio.create_task(reset_rate_limit())
+
+
+# Discord on message event
 @client.event
 async def on_message(message):
     if message.content.lower().startswith(TRIGGER_PHRASE) and not message.author.bot:
         if await rate_limiter(message):
             await chat(message)
 
+
 # Function for chat completion
 async def chat(message):
+    agent = get_agent(message.author.id)
     async with message.channel.typing():
         try:
             for chunk in agent.execute(message.content, stream=True):
                 if isinstance(chunk, AgentResult):
-                    agent_result = chunk.content
-                    await message.channel.send(agent_result)
+                    await message.channel.send(chunk.content)
         except Exception as e:
             await message.channel.send(f"Sorry, I ran into the following error: {e}")
 
