@@ -1,220 +1,120 @@
-from typing import List, Optional
-from pydantic import BaseModel, PrivateAttr, Field
-from enum import Enum
+import ipaddress
 import json
+import os
+import socket
+from urllib.parse import urlparse
 
-from compositeai.agents.base_agent import (
-    AgentOutput, 
-    AgentStep, 
-    AgentResult, 
-    BaseAgent,
-)
-from compositeai.drivers.base_driver import (
-    DriverInput, 
-    DriverToolChoice, 
-    DriverMessage,
-    SystemMessage,
-    UserMessage,
-    AssistantMessage,
-    ToolMessage,
-)
+import requests
+from agents import Agent, function_tool
+from bs4 import BeautifulSoup
+from dotenv import load_dotenv
 
+load_dotenv()
 
-class NextStep(Enum):
-    PLAN = 'plan'
-    ACTION = 'action'
-    OBSERVE = 'observe'
-    OUTPUT = 'output'
+MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna")
+MAX_TURNS = 10
+SEARCH_RESULT_LIMIT = 5
+SCRAPE_CHAR_LIMIT = 4000
+REQUEST_TIMEOUT = 15
 
-
-class StepCheck(BaseModel):
-    complete: bool = Field(description="true if the current step is complete")
+AGENT_INSTRUCTIONS = """
+You are a helpful Discord chat bot named Susbot.
+Use google_search when a question needs current information or sources.
+Use scrape_website when a search result or a URL the user shared needs to be read.
+Keep replies concise enough for Discord. Cite links when you used search or a page.
+If a tool fails, say what failed and answer with what you still know.
+""".strip()
 
 
-class Agent(BaseAgent):
-    _memory_chat: List[DriverMessage] = PrivateAttr(default=[])
-    _memory_curr_execution: List[DriverMessage] = PrivateAttr(default=[])
-    _initial_plan: List[str] = PrivateAttr(default=[])
-    _next_step: NextStep = PrivateAttr(default=NextStep.PLAN)
+def _is_public_http_url(url: str) -> bool:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    try:
+        addresses = socket.getaddrinfo(parsed.hostname, None)
+    except socket.gaierror:
+        return False
+    for address in addresses:
+        ip = ipaddress.ip_address(address[4][0])
+        if not ip.is_global:
+            return False
+    return True
 
 
-    def __init__(self, **data):
-        # Superclass init
-        super().__init__(**data)
-        # Add agent description as system message for LLM
-        self._memory_chat.append(
-            SystemMessage(
-                role="system",
-                content=self.description,
-            ),
+@function_tool
+def google_search(query: str) -> str:
+    """Search Google and return the top organic results.
+
+    Args:
+        query: The search query.
+    """
+    api_key = os.getenv("SERP_API_KEY")
+    if not api_key:
+        return "Search is unavailable because SERP_API_KEY is not set."
+
+    try:
+        response = requests.post(
+            "https://google.serper.dev/search",
+            headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
+            data=json.dumps({"q": query}),
+            timeout=REQUEST_TIMEOUT,
         )
+        response.raise_for_status()
+        organic = response.json().get("organic") or []
+    except Exception as exc:
+        return f"Google search failed: {exc}"
+
+    if not organic:
+        return "No search results found."
+
+    lines = []
+    for item in organic[:SEARCH_RESULT_LIMIT]:
+        title = item.get("title") or "Untitled"
+        link = item.get("link") or ""
+        snippet = item.get("snippet") or ""
+        lines.append(f"{title}\n{link}\n{snippet}".strip())
+    return "\n\n".join(lines)
 
 
-    def exec_init(self, task: str, input: Optional[str] = None) -> None:
-        # Add additional input to task, if given
-        if input:
-            task = f"""
-            {task}
+@function_tool
+def scrape_website(url: str) -> str:
+    """Fetch a public web page and return its visible text.
 
-            SOME INFO YOU ARE GIVEN TO START THE TASK:
-            {input}
-            """
-        # Add task to LLM as a user message
-        self._memory_chat.append(UserMessage(role="user", content=task))
-        
+    Args:
+        url: The http or https URL to read.
+    """
+    if not _is_public_http_url(url):
+        return "Only public http and https pages can be scraped."
 
-    def iterate(self) -> AgentOutput:
-        # Run iteration based on next step
-        match self._next_step:
-            case NextStep.PLAN:
-                return self._plan()
-            case NextStep.ACTION:
-                return self._action()
-            case NextStep.OBSERVE:
-                return self._observe()
-            case NextStep.OUTPUT:
-                return self._output()
-            
-
-    def _plan(self) -> AgentStep:
-        # Generate a plan formatted as list of steps 
-        plan_prompt = f"WRITE WHAT YOU SHOULD DO NEXT:"
-        self._memory_curr_execution.append(SystemMessage(role="system", content=plan_prompt))
-        messages = self._memory_chat + self._memory_curr_execution
-        driver_input = DriverInput(
-            messages=messages,
-            temperature=0.0,
+    try:
+        response = requests.get(
+            url,
+            timeout=REQUEST_TIMEOUT,
+            headers={"User-Agent": "Susbot/1.0"},
         )
-        response = self.driver.generate(input=driver_input)
-        self._memory_curr_execution.append(AssistantMessage(role="assistant", content=response.content))
-        self._next_step = NextStep.ACTION
-        return AgentStep(content=response.content)
-    
-    
-    def _action(self) -> AgentStep:
-        # Generate action based on the step
-        system_message = "WORK ON WHAT YOU SHOULD DO NEXT:"
-        self._memory_curr_execution.append(SystemMessage(role="system", content=system_message))
-        driver_input = DriverInput(
-            messages=self._memory_chat + self._memory_curr_execution,
-            tools=self.tools,
-            tool_choice=DriverToolChoice.AUTO,
-            temperature=0.0,
-        )
-        response = self.driver.generate(input=driver_input)
-        tool_calls = response.tool_calls
+        response.raise_for_status()
+    except Exception as exc:
+        return f"Could not fetch {url}: {exc}"
 
-        # If no tools called, 
-        if not tool_calls:
-            # Record response in memory
-            self._memory_curr_execution.append(AssistantMessage(role="assistant", content=response.content))
-            self._next_step = NextStep.OUTPUT
-            return AgentStep(content=response.content)
-        
-        # If tools called, go to OBSERVE step and stream tool calls as AgentStep
-        else:
-            tool_messages = []
-            observations = ""
-            for tool_call in tool_calls:
-                # Get function call info
-                function_name = tool_call.name
-                function_args = json.loads(tool_call.args)
-                tool_call_id = tool_call.id
+    content_type = response.headers.get("Content-Type", "")
+    if "html" not in content_type and "text" not in content_type and content_type:
+        return f"Skipped {url} because it is not a text page ({content_type})."
 
-                # Iterate through provided tools to check if driver_response function call matches one
-                no_match_flag = True
-                for tool in self.tools:
-                    # If match, run tool function on arguments for result, and append to memory
-                    if tool.get_schema().name == function_name:
-                        no_match_flag = False
-                        function_result = str(tool.func(**function_args))
-
-                        # Put condensed result into tool message
-                        tool_message = ToolMessage(
-                            role="tool", 
-                            content=function_result,
-                            tool_call_id=tool_call_id,
-                        )
-                        tool_messages.append(tool_message)
-
-                        # Add to overall observations
-                        observations += "\n\n" + function_result
-                
-                # If driver_response function call matches none of the given tools
-                if no_match_flag:
-                    raise Exception("Driver called function, function call does not match any of the provided tools.")
-                
-            # Once tool messages has been obtained from the results of function calls, add to memory
-            self._memory_curr_execution.append(AssistantMessage(role="assistant", tool_calls=tool_calls))
-            self._memory_curr_execution += tool_messages
-            self._next_step = NextStep.OBSERVE
-
-            # Return string concatenated version of condensed tool call results
-            tool_observe = ""
-            for tool_call in tool_calls:
-                tool_observe += f"Calling tool:\n```json\n{tool_call.name}\n```\n"
-                tool_observe += f"Parameters:\n```json\n{tool_call.args}\n```\n\n"
-            tool_observe += f"Results:\n```json\n{observations}\n```"
-            return AgentStep(content=tool_observe)
+    soup = BeautifulSoup(response.text, "html.parser")
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+    text = " ".join(soup.get_text(" ").split())
+    if not text:
+        return f"No readable text found at {url}."
+    if len(text) > SCRAPE_CHAR_LIMIT:
+        text = text[:SCRAPE_CHAR_LIMIT] + "..."
+    return text
 
 
-    def _observe(self) -> AgentStep:
-        step_check_prompt = f"""
-        DO YOU HAVE ENOUGH INFORMATION TO COMPLETE THE TASK?
-
-        The output should be formatted as a JSON instance that conforms to the JSON schema below.
-
-        As an example, for the schema {{"properties": {{"foo": {{"title": "Foo", "description": "a list of strings", "type": "array", "items": {{"type": "string"}}}}}}, "required": ["foo"]}}
-        the object {{"foo": ["bar", "baz"]}} is a well-formatted instance of the schema. The object {{"properties": {{"foo": ["bar", "baz"]}}}} is not well-formatted.
-
-        Here is the output schema:
-        ```
-        {StepCheck.model_json_schema()}
-        ```
-        """
-        self._memory_curr_execution.append(SystemMessage(role="system", content=step_check_prompt))
-        driver_input = DriverInput(
-            messages=self._memory_chat + self._memory_curr_execution,
-            temperature=0.0,
-            response_format="json_object"
-        )
-        completed = self.driver.generate(input=driver_input)
-        completed = json.loads(completed.content)["complete"]
-
-        if completed:
-            self._next_step = NextStep.OUTPUT
-            self._memory_curr_execution.append(AssistantMessage(role="assistant", content="Completed Task."))
-            return AgentStep(content=f"Completed Task.")
-        else:
-            self._next_step = NextStep.PLAN
-            self._memory_curr_execution.append(AssistantMessage(role="assistant", content="Continuing Task..."))
-            return AgentStep(content=f"Continuing Task...")
-
-
-    def _output(self) -> AgentResult:
-        result_prompt = f"""
-        ANSWER THE USER'S REQUEST.
-        """
-        self._memory_curr_execution.append(SystemMessage(role="system", content=result_prompt))
-        driver_input = DriverInput(
-            messages=self._memory_chat + self._memory_curr_execution,
-            temperature=0.0,
-        )
-        response = self.driver.generate(input=driver_input)
-        self._memory_chat.append(AssistantMessage(role="assistant", content=response.content))
-
-        # Remove earliest two chat messages (skipping system prompt) if more than 10 in memory
-        if len(self._memory_chat) >= 10:
-            self._memory_chat.pop(1)
-            self._memory_chat.pop(1)
-
-        # Reset state to intake new task
-        self._next_step = NextStep.PLAN
-        self._memory_curr_execution.clear()
-
-        # Return final output
-        return AgentResult(content=response.content)
-    
-    
-    def get_memory(self) -> List[DriverMessage]:
-        return self._memory_chat
+def create_agent() -> Agent:
+    return Agent(
+        name="Susbot",
+        instructions=AGENT_INSTRUCTIONS,
+        model=MODEL,
+        tools=[google_search, scrape_website],
+    )

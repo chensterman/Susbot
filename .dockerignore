@@ -12,5 +12,7 @@ __pycache__/
 .env.*
 !.env.example
 .DS_Store
+conversations.db
+conversations.db-*
 *.egg-info/
 .eggs/
