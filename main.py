@@ -7,6 +7,7 @@ from agents import Runner, SQLiteSession
 from dotenv import load_dotenv
 
 from agent import MAX_TURNS, create_agent
+from gate import addressed_probability, reply_threshold, should_reply_from_probability
 
 TRIGGER_PHRASE = "hey susbot"
 DISCORD_MESSAGE_LIMIT = 2000
@@ -83,20 +84,71 @@ async def on_ready():
         _reset_task = asyncio.create_task(reset_rate_limit())
 
 
+def mentions_bot(message):
+    return client.user is not None and client.user in message.mentions
+
+
+async def replied_to_bot(message):
+    if message.reference is None or client.user is None:
+        return False
+    replied = message.reference.resolved
+    if replied is None and message.reference.message_id:
+        try:
+            replied = await message.channel.fetch_message(message.reference.message_id)
+        except nextcord.HTTPException:
+            return False
+    return replied is not None and getattr(replied, "author", None) is not None and replied.author.id == client.user.id
+
+
+def prompt_from(message):
+    text = message.content.strip()
+    if text.lower().startswith(TRIGGER_PHRASE):
+        text = text[len(TRIGGER_PHRASE):].strip()
+    if client.user is not None:
+        text = text.replace(client.user.mention, " ")
+        text = text.replace(f"<@!{client.user.id}>", " ")
+    return " ".join(text.split())
+
+
+async def should_answer(message):
+    if message.content.lower().startswith(TRIGGER_PHRASE) or mentions_bot(message):
+        return True
+    if await replied_to_bot(message):
+        return True
+    if not os.getenv("OPENROUTER_API_KEY"):
+        return False
+
+    replied_text = None
+    replied = message.reference.resolved if message.reference else None
+    if replied is not None and getattr(replied, "content", None):
+        replied_text = replied.content
+
+    state = {
+        "bot_name": "Susbot",
+        "message": message.content,
+        "replying_to": replied_text,
+    }
+    try:
+        probability = await asyncio.to_thread(addressed_probability, state)
+    except Exception:
+        return False
+    return should_reply_from_probability(probability, reply_threshold())
+
+
 @client.event
 async def on_message(message):
-    if message.author.bot:
+    if message.author.bot or not message.content.strip():
         return
-    if not message.content.lower().startswith(TRIGGER_PHRASE):
+    if not await should_answer(message):
         return
     if await rate_limiter(message):
         await chat(message)
 
 
 async def chat(message):
-    prompt = message.content[len(TRIGGER_PHRASE):].strip()
+    prompt = prompt_from(message)
     if not prompt:
-        await message.channel.send("Ask me something after `hey susbot`.")
+        await message.channel.send("Ask me something after `hey susbot`, or mention me with a question.")
         return
 
     async with lock_for(message.author.id):
