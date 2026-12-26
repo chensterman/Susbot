@@ -9,6 +9,8 @@ from agents import Agent, function_tool
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
+from messenger import MessengerError, draft_message
+
 load_dotenv()
 
 MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna")
@@ -18,9 +20,11 @@ SCRAPE_CHAR_LIMIT = 4000
 REQUEST_TIMEOUT = 15
 
 AGENT_INSTRUCTIONS = """
-You are a helpful Discord chat bot named Susbot.
+You are a helpful Discord chat bot named Susbot. Speak as Susbot. Never speak as Leon or as anyone else, and never pretend a message came from another person.
 Use google_search when a question needs current information or sources.
 Use scrape_website when a search result or a URL the user shared needs to be read.
+If Leon asks you to message someone, call draft_direct_message with one person and the message. Show him the draft. Do not say the message was sent. It is sent only after Leon confirms.
+Never message more than one person, and never offer to contact people who did not ask to hear from Susbot.
 Keep replies concise enough for Discord. Cite links when you used search or a page.
 If a tool fails, say what failed and answer with what you still know.
 """.strip()
@@ -111,10 +115,24 @@ def scrape_website(url: str) -> str:
     return text
 
 
+@function_tool
+async def draft_direct_message(recipient: str, message: str) -> str:
+    """Prepare one direct message for Leon to review. This never sends the message.
+
+    Args:
+        recipient: One person's name, mention, or Discord user ID.
+        message: The message Leon wants Susbot to pass along.
+    """
+    try:
+        return await draft_message(recipient, message)
+    except MessengerError as exc:
+        return str(exc)
+
+
 def create_agent() -> Agent:
     return Agent(
         name="Susbot",
         instructions=AGENT_INSTRUCTIONS,
         model=MODEL,
-        tools=[google_search, scrape_website],
+        tools=[google_search, scrape_website, draft_direct_message],
     )

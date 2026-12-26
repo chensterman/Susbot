@@ -25,9 +25,11 @@ dist/
 *.egg-info/
 .eggs/
 
-# Local conversation history
+# Local conversation history and DM contact list
 conversations.db
 conversations.db-*
+dm_contacts.db
+dm_contacts.db-*
 
 # Editors and OS
 .DS_Store
