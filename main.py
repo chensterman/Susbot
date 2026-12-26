@@ -8,6 +8,17 @@ from dotenv import load_dotenv
 
 from agent import MAX_TURNS, create_agent
 from gate import addressed_probability, reply_threshold, should_reply_from_probability
+from messenger import (
+    bind_client,
+    cancel_pending,
+    confirmation_action,
+    confirm_pending,
+    pending_for,
+    pending_summary,
+    remember_dm_contact,
+    reset_request,
+    set_request,
+)
 
 TRIGGER_PHRASE = "hey susbot"
 DISCORD_MESSAGE_LIMIT = 2000
@@ -18,7 +29,9 @@ SESSION_DB_PATH = os.getenv("SESSION_DB_PATH", "conversations.db")
 
 intents = nextcord.Intents.default()
 intents.message_content = True
+intents.members = True
 client = nextcord.Client(intents=intents)
+bind_client(client)
 
 agent = create_agent()
 rate_limit_period = 5
@@ -75,6 +88,10 @@ async def reset_rate_limit():
     while True:
         await asyncio.sleep(3600)
         user_last_command_time.clear()
+
+
+def is_direct_message(message):
+    return message.guild is None
 
 
 @client.event
@@ -139,7 +156,21 @@ async def should_answer(message):
 async def on_message(message):
     if message.author.bot or not message.content.strip():
         return
-    if not await should_answer(message):
+
+    if is_direct_message(message):
+        remember_dm_contact(message.author.id)
+
+    action = confirmation_action(message.content)
+    if action and pending_for(message.author.id, message.channel.id):
+        if action == "confirm":
+            reply = await confirm_pending(message.author.id, message.channel.id)
+        else:
+            reply = cancel_pending(message.author.id, message.channel.id)
+        if reply:
+            await message.channel.send(reply)
+        return
+
+    if not is_direct_message(message) and not await should_answer(message):
         return
     if await rate_limiter(message):
         await chat(message)
@@ -148,23 +179,37 @@ async def on_message(message):
 async def chat(message):
     prompt = prompt_from(message)
     if not prompt:
-        await message.channel.send("Ask me something after `hey susbot`, or mention me with a question.")
+        if is_direct_message(message):
+            await message.channel.send("What can I help you with?")
+        else:
+            await message.channel.send("Ask me something after `hey susbot`, or mention me with a question.")
         return
 
-    async with lock_for(message.author.id):
-        async with message.channel.typing():
-            try:
-                result = await Runner.run(
-                    agent,
-                    f"{message.author.display_name}: {prompt}",
-                    session=session_for(message.author.id),
-                    max_turns=MAX_TURNS,
-                )
-                reply = result.final_output
-                if not isinstance(reply, str):
-                    reply = str(reply)
-            except Exception as exc:
-                reply = f"Sorry, I ran into the following error: {exc}"
+    pending = pending_summary(message.author.id, message.channel.id)
+    if pending:
+        prompt = (
+            f"{prompt}\n\nThere is a pending direct-message draft. Do not send it.\n{pending}\n"
+            "Ask Leon to reply yes to send it, or no to cancel."
+        )
+
+    token = set_request(message.author.id, message.channel.id)
+    try:
+        async with lock_for(message.author.id):
+            async with message.channel.typing():
+                try:
+                    result = await Runner.run(
+                        agent,
+                        f"{message.author.display_name}: {prompt}",
+                        session=session_for(message.author.id),
+                        max_turns=MAX_TURNS,
+                    )
+                    reply = result.final_output
+                    if not isinstance(reply, str):
+                        reply = str(reply)
+                except Exception as exc:
+                    reply = f"Sorry, I ran into the following error: {exc}"
+    finally:
+        reset_request(token)
 
     for chunk in split_message(reply):
         await message.channel.send(chunk)
