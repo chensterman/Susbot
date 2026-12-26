@@ -1,10 +1,20 @@
 # Susland Bot
 
-Discord bot that answers when a message starts with `hey susbot`.
+Discord bot that answers when someone talks to Susbot.
 It uses the OpenAI Agents SDK for tool calling, with Google search and public-page reading.
 Conversation history is stored per Discord user in `conversations.db`.
 
 Currently hosted using a Google Cloud VM.
+
+## When it replies
+
+Susbot always answers when a message:
+
+1. Starts with `hey susbot`
+2. Mentions the bot
+3. Replies to one of the bot's messages
+
+Other messages are checked with Jev, a decision model on OpenRouter. Susbot answers only when Jev's probability that the message is addressed to it is at least `REPLY_THRESHOLD`. The default is `0.8`. If `OPENROUTER_API_KEY` is missing, those other messages are ignored.
 
 ## Setup
 
